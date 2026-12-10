@@ -17,6 +17,9 @@ import Foundation
 /// tries the integer, so types whose `CodingKeys` have `Int` raw values can decode
 /// integer-keyed maps such as COSE keys.
 ///
+/// `[UInt8]` decodes from a byte string, as ``CBOREncoder`` writes it, or from an
+/// array of integers, as plain `Codable` shapes it.
+///
 /// With the `FoundationSupport` trait (the default), `Data` decodes from a byte
 /// string and `Date` from a number of seconds since 1970-01-01T00:00Z, either
 /// wrapped in tag 1 as ``CBOREncoder`` writes it or bare, as protocols such as
@@ -183,9 +186,22 @@ private final class _CBORDecoder: Decoder {
         SingleValueContainer(decoder: self)
     }
 
-    /// Decode any `Decodable` type from this decoder's value, special-casing `Data`
-    /// and `Date` when Foundation support is enabled.
+    /// Decode any `Decodable` type from this decoder's value, special-casing
+    /// `[UInt8]`, and `Data` and `Date` when Foundation support is enabled.
     func unbox<T: Decodable>(as type: T.Type) throws -> T {
+        if type == [UInt8].self {
+            switch cbor {
+            case .byteString(let bytes):
+                return bytes as! T
+            case .array:
+                // An array of integers is how plain `Codable` shapes `[UInt8]`,
+                // and how this encoder wrote it before 1.0, so it still decodes,
+                // through the unkeyed container below.
+                break
+            default:
+                throw typeMismatch([UInt8].self, cbor, codingPath)
+            }
+        }
         #if FoundationSupport
         if type == Data.self {
             guard case .byteString(let bytes) = cbor else {

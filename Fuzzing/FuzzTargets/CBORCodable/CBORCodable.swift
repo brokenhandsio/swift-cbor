@@ -32,10 +32,11 @@ struct Everything: Codable {
     var absentOptional: String?
     var nested: Nested
     var numbers: [Int32]
-    var nestedArrays: [[UInt8]]
+    var nestedArrays: [[UInt16]]
     var records: [Nested]
     var optionals: [String?]
     var lookup: [String: Int16]
+    var bytes: [UInt8]
 }
 
 /// Drives recursion through the Codable bridge on nested CBOR arrays.

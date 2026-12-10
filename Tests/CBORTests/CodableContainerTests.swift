@@ -47,12 +47,15 @@ struct Everything: Codable, Equatable {
     // Unkeyed containers: of a sized integer, of a nested type, and nested
     // inside one another.
     var numbers: [Int32]
-    var nestedArrays: [[UInt8]]
+    var nestedArrays: [[UInt16]]
     var records: [Nested]
     var optionals: [String?]
 
     // A map with non-trivial keys.
     var lookup: [String: Int16]
+
+    // A byte string, which `[UInt8]` encodes as instead of an unkeyed container.
+    var bytes: [UInt8]
 
     static let sample = Everything(
         flag: true,
@@ -65,10 +68,11 @@ struct Everything: Codable, Equatable {
         absentOptional: nil,
         nested: Nested(small: 7, wide: 1e100),
         numbers: [1, -2, 3],
-        nestedArrays: [[1, 2], [], [255]],
+        nestedArrays: [[1, 2], [], [65535]],
         records: [Nested(small: -1, wide: 0), Nested(small: 127, wide: -0.0)],
         optionals: ["a", nil, "c"],
-        lookup: ["one": 1, "two": 2]
+        lookup: ["one": 1, "two": 2],
+        bytes: [0x00, 0x7F, 0xFF]
     )
 }
 

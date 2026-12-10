@@ -15,6 +15,7 @@ import Foundation
 /// Output is stable for the same value: map keys are sorted. Floating-point
 /// values retain their declared width rather than using the shortest width.
 /// Keyed `Codable` containers write text keys, including integer `CodingKey`s.
+/// `[UInt8]` encodes as a byte string rather than an array of integers.
 ///
 /// With the `FoundationSupport` trait (the default), two Foundation types get a
 /// native CBOR form rather than their own `Encodable` conformance:
@@ -45,10 +46,16 @@ public struct CBOREncoder: Sendable {
     public func encode<T: Encodable>(_ value: T) throws -> [UInt8] {
         var out: [UInt8] = []
         out.reserveCapacity(64)
-        #if FoundationSupport
         // Metatype comparisons rather than `as?` casts: in the unspecialized
         // generic code Codable runs through, a failed dynamic cast is the slower
         // of the two, and nearly every value fails both.
+        if T.self == [UInt8].self {
+            let bytes = value as! [UInt8]
+            appendTypedArgument(major: 2, UInt64(bytes.count), to: &out)
+            out.append(contentsOf: bytes)
+            return out
+        }
+        #if FoundationSupport
         if T.self == Data.self {
             let data = value as! Data
             appendTypedArgument(major: 2, UInt64(data.count), to: &out)
@@ -160,10 +167,14 @@ private enum EncodingPathKey: CodingKey {
     init?(intValue: Int) { self = .index(intValue) }
 }
 
-/// Encode a nested `Encodable` value into a node, special-casing `Data` and `Date`.
+/// Encode a nested `Encodable` value into a node, special-casing `[UInt8]`, `Data`
+/// and `Date`.
 private func boxNode<T: Encodable>(
     _ value: T, path: EncodingPath, userInfo: [CodingUserInfoKey: Any]
 ) throws -> EncodingNode {
+    if T.self == [UInt8].self {
+        return .scalar(.byteString(value as! [UInt8]))
+    }
     #if FoundationSupport
     if T.self == Data.self {
         return .scalar(.byteString([UInt8](value as! Data)))

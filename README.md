@@ -145,6 +145,12 @@ Swift structs encode to CBOR maps keyed by their property names, with the keys
 sorted. All keyed `Codable` containers write text keys: even `[Int: Value]` writes
 keys such as `"1"` as text. Use the `CBOR` value model to write integer-keyed maps.
 The decoder accepts integer keys as a fallback when the text key is absent.
+
+`[UInt8]` encodes as a byte string rather than an array of integers. It decodes
+from a byte string, and also from an array of integers, which is how plain
+`Codable` shapes it. Other collections of bytes, such as `ContiguousArray<UInt8>`,
+are still arrays.
+
 With the `FoundationSupport` trait enabled (the default), two Foundation
 types get a native CBOR form:
 
@@ -233,7 +239,8 @@ swift test --disable-default-traits
 With the trait off, the entire value model, the `Span`-based parser, value-model
 encode/decode, and the Codable bridge for all non-`Data` types are available with
 no Foundation linked. (`Data` properties then encode via standard `Codable` as an
-array of integers rather than a byte string.)
+array of integers rather than a byte string. Use `[UInt8]` for byte strings without
+Foundation.)
 
 ## Documentation
 
