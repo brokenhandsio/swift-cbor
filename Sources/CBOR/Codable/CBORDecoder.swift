@@ -79,6 +79,15 @@ public struct CBORDecoder: Sendable {
         try decode(type, fromValue: CBOR.decode(bytes, options: options))
     }
 
+    /// Decode a value of the given type from a borrowed view of CBOR bytes.
+    ///
+    /// Use this for bytes held in other containers, such as `Data` or a byte
+    /// buffer, without first copying them into an array. Error offsets count
+    /// from the start of the span.
+    public func decode<T: Decodable>(_ type: T.Type = T.self, from bytes: Span<UInt8>) throws -> T {
+        try decode(type, fromValue: CBOR.decode(bytes, options: options))
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, fromValue cbor: CBOR) throws -> T {
         // Decoder.userInfo is specified as [CodingUserInfoKey: Any]. Convert
         // once per decode, then share that dictionary with all child decoders.
