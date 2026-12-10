@@ -57,6 +57,33 @@ let person = Person(name: "Ada Lovelace", age: 36, scores: [1.5, 2.25, -3.0, 99.
 let pointBytes: [UInt8] = [0xa2, 0x61, 0x78, 0x01, 0x61, 0x79, 0x02]
 struct Point: Codable { var x: Int; var y: Int }
 
+/// A stored WebAuthn-style credential. Its two `[UInt8]` fields are coded as
+/// byte strings rather than arrays of integers.
+struct Credential: Codable {
+    var id: [UInt8]
+    var publicKey: [UInt8]
+    var signCount: UInt32
+}
+
+let credential = Credential(
+    id: Array(repeating: 0xc3, count: 32),
+    publicKey: coseKeyBytes,
+    signCount: 1_000_000
+)
+
+/// Encoding of `credential`, keys in canonical order:
+/// {"id": h'c3…'(32), "publicKey": h'a5…'(77), "signCount": 1000000}.
+let credentialBytes: [UInt8] = {
+    var bytes: [UInt8] = [0xa3]                                 // map(3)
+    bytes += [0x62] + Array("id".utf8)                          // "id"
+    bytes += [0x58, 0x20] + Array(repeating: 0xc3, count: 32)   // bytes(32)
+    bytes += [0x69] + Array("publicKey".utf8)                   // "publicKey"
+    bytes += [0x58, UInt8(coseKeyBytes.count)] + coseKeyBytes   // bytes(77)
+    bytes += [0x69] + Array("signCount".utf8)                   // "signCount"
+    bytes += [0x1a, 0x00, 0x0f, 0x42, 0x40]                     // 1000000
+    return bytes
+}()
+
 // MARK: - Benchmarks
 
 let benchmarks: @Sendable () -> Void = {
@@ -127,6 +154,18 @@ let benchmarks: @Sendable () -> Void = {
     Benchmark("Codable/decode Point") { benchmark in
         for _ in benchmark.scaledIterations {
             blackHole(try CBORDecoder().decode(Point.self, from: pointBytes))
+        }
+    }
+
+    Benchmark("Codable/encode Credential") { benchmark in
+        for _ in benchmark.scaledIterations {
+            blackHole(try CBOREncoder().encode(credential))
+        }
+    }
+
+    Benchmark("Codable/decode Credential") { benchmark in
+        for _ in benchmark.scaledIterations {
+            blackHole(try CBORDecoder().decode(Credential.self, from: credentialBytes))
         }
     }
 }

@@ -36,5 +36,12 @@ discoveries shared a directory.
   code point or fall between complete code points.
 - `CBORCodable/recursive-arrays-129` — 129 nested one-element arrays followed by
   an empty array; the Codable recursion guard should reject it with an error.
+- `CBORCodable/everything-sample` — `Everything.sample` from the unit tests,
+  encoded by `CBOREncoder`. Random mutation never assembles a map with all of
+  `Everything`'s keys, so without it the target only ever rejects input and its
+  fixed-point check never runs. Regenerate it if `Everything` changes shape.
+- `CBORCodable/everything-sample-byte-array` — the same value with `bytes` written
+  as an array of integers rather than a byte string, the other form `[UInt8]`
+  decodes from.
 
 Adding more is just a matter of dropping files in.
