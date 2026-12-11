@@ -47,12 +47,15 @@ struct Everything: Codable, Equatable {
     // Unkeyed containers: of a sized integer, of a nested type, and nested
     // inside one another.
     var numbers: [Int32]
-    var nestedArrays: [[UInt8]]
+    var nestedArrays: [[UInt16]]
     var records: [Nested]
     var optionals: [String?]
 
     // A map with non-trivial keys.
     var lookup: [String: Int16]
+
+    // A byte string, which `[UInt8]` encodes as instead of an unkeyed container.
+    var bytes: [UInt8]
 
     static let sample = Everything(
         flag: true,
@@ -65,10 +68,11 @@ struct Everything: Codable, Equatable {
         absentOptional: nil,
         nested: Nested(small: 7, wide: 1e100),
         numbers: [1, -2, 3],
-        nestedArrays: [[1, 2], [], [255]],
+        nestedArrays: [[1, 2], [], [65535]],
         records: [Nested(small: -1, wide: 0), Nested(small: 127, wide: -0.0)],
         optionals: ["a", nil, "c"],
-        lookup: ["one": 1, "two": 2]
+        lookup: ["one": 1, "two": 2],
+        bytes: [0x00, 0x7F, 0xFF]
     )
 }
 
@@ -106,6 +110,19 @@ private final class Derived: Base {
     }
 }
 
+/// Decode `bytes` through `CBORDecoder`'s `Span` overload.
+///
+/// `#expect` rewrites the expressions inside it, closures included, into values
+/// it can log, and a span can't escape into those. Making the span in here keeps
+/// it out of the macro's reach.
+private func decodeThroughSpan<T: Decodable>(
+    _ type: T.Type,
+    from bytes: ArraySlice<UInt8>,
+    using decoder: CBORDecoder = CBORDecoder()
+) throws -> T {
+    try decoder.decode(type, from: bytes.span)
+}
+
 @Suite("Codable containers")
 struct CodableContainerTests {
     @Test("every integer width, float and container shape survives a round trip")
@@ -133,6 +150,29 @@ struct CodableContainerTests {
         let padded = [0xFF] + bytes + [0xFF]
         let slice = padded[1..<(padded.count - 1)]
         #expect(try CBORDecoder().decode(Everything.self, from: slice) == Everything.sample)
+    }
+
+    @Test("decoding accepts a Span, as Data or a byte buffer can provide")
+    func decodeFromSpan() throws {
+        let bytes = try CBOREncoder().encode(Everything.sample)
+        let padded = [0xFF] + bytes + [0xFF]
+        let slice = padded[1..<(padded.count - 1)]
+        #expect(try decodeThroughSpan(Everything.self, from: slice) == Everything.sample)
+    }
+
+    @Test("decoding from a Span applies the decoder's options and rejects trailing bytes")
+    func decodeFromSpanChecksInput() {
+        // [[0]]: the leaf, at offset 2, is two levels deep.
+        let nested: [UInt8] = [0x81, 0x81, 0x00]
+        let shallow = CBORDecoder(options: CBORDecodingOptions(maximumDepth: 1))
+        #expect(throws: CBORError.maxDepthExceeded(limit: 1, offset: 2)) {
+            try decodeThroughSpan([[Int]].self, from: nested[...], using: shallow)
+        }
+        // The trailing byte's offset counts from the start of the span, not the array.
+        let padded: [UInt8] = [0xFF, 0x00, 0x00]
+        #expect(throws: CBORError.trailingData(remaining: 1, offset: 1)) {
+            try decodeThroughSpan(Int.self, from: padded[1...])
+        }
     }
 
     @Test("an absent optional decodes as nil rather than failing")

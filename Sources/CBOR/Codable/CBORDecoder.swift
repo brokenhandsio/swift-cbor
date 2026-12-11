@@ -17,6 +17,15 @@ import Foundation
 /// tries the integer, so types whose `CodingKeys` have `Int` raw values can decode
 /// integer-keyed maps such as COSE keys.
 ///
+/// `[UInt8]` decodes from a byte string, as ``CBOREncoder`` writes it, or from an
+/// array of integers, as plain `Codable` shapes it.
+///
+/// `Double` and `Float` decode from a float of any width, and from an integer the
+/// type holds exactly, as other encoders write whole numbers. An integer that
+/// would have to be rounded throws: `9007199254740993` (2^53 + 1) is not a
+/// `Double`. A double decoded as `Float` is rounded, as `Float(_:)` rounds it,
+/// unless it is too large for `Float`, which throws rather than becoming infinity.
+///
 /// With the `FoundationSupport` trait (the default), `Data` decodes from a byte
 /// string and `Date` from a number of seconds since 1970-01-01T00:00Z, either
 /// wrapped in tag 1 as ``CBOREncoder`` writes it or bare, as protocols such as
@@ -25,12 +34,46 @@ public struct CBORDecoder: Sendable {
     /// Options applied when reading the CBOR bytes.
     public var options: CBORDecodingOptions
 
+    /// Context available to every `Decodable` value through `Decoder.userInfo`.
+    ///
+    /// These values are not read from CBOR bytes. Values must conform to
+    /// `Sendable` so the decoder can be shared across concurrency domains.
+    public var userInfo: [CodingUserInfoKey: any Sendable]
+
+    /// Maximum number of nested `Decodable.init(from:)` calls. Defaults to `128`.
+    ///
+    /// This is separate from ``CBORDecodingOptions/maximumDepth``: a single
+    /// recursive Swift model can use several stack frames per CBOR container.
+    /// Exceeding this limit throws `DecodingError.dataCorrupted`. Raising it can
+    /// exhaust a small thread stack, depending on the decoded type and build.
+    public var maximumCodableDepth: Int
+
     /// Create a decoder.
     ///
-    /// - Parameter options: How to read the CBOR bytes: the depth limit and
-    ///   whether duplicate map keys are an error.
+    /// - Parameter options: How to parse the CBOR bytes.
     public init(options: CBORDecodingOptions = .default) {
+        self.init(options: options, maximumCodableDepth: 128)
+    }
+
+    /// Create a decoder with a custom limit on nested `Decodable` calls.
+    ///
+    /// - Parameters:
+    ///   - options: How to parse the CBOR bytes.
+    ///   - maximumCodableDepth: Maximum nested generic `Decodable` calls.
+    public init(options: CBORDecodingOptions = .default, maximumCodableDepth: Int) {
         self.options = options
+        self.maximumCodableDepth = maximumCodableDepth
+        self.userInfo = [:]
+    }
+
+    /// Create a decoder with context for custom `Decodable` implementations.
+    public init(
+        options: CBORDecodingOptions = .default,
+        maximumCodableDepth: Int = 128,
+        userInfo: [CodingUserInfoKey: any Sendable]
+    ) {
+        self.init(options: options, maximumCodableDepth: maximumCodableDepth)
+        self.userInfo = userInfo
     }
 
     /// Decode a value of the given type from CBOR bytes.
@@ -45,8 +88,25 @@ public struct CBORDecoder: Sendable {
         try decode(type, fromValue: CBOR.decode(bytes, options: options))
     }
 
+    /// Decode a value of the given type from a borrowed view of CBOR bytes.
+    ///
+    /// Use this for bytes held in other containers, such as `Data` or a byte
+    /// buffer, without first copying them into an array. Error offsets count
+    /// from the start of the span.
+    public func decode<T: Decodable>(_ type: T.Type = T.self, from bytes: Span<UInt8>) throws -> T {
+        try decode(type, fromValue: CBOR.decode(bytes, options: options))
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, fromValue cbor: CBOR) throws -> T {
-        try _CBORDecoder(cbor: cbor, options: options).unbox(as: type)
+        // Decoder.userInfo is specified as [CodingUserInfoKey: Any]. Convert
+        // once per decode, then share that dictionary with all child decoders.
+        let protocolUserInfo: [CodingUserInfoKey: Any] =
+            userInfo.isEmpty ? [:] : userInfo.mapValues { $0 as Any }
+        return try _CBORDecoder(
+            cbor: cbor, options: options, maximumCodableDepth: maximumCodableDepth,
+            userInfo: protocolUserInfo
+        )
+            .unbox(as: type)
     }
 }
 
@@ -62,7 +122,9 @@ private enum PathComponent {
 private final class _CBORDecoder: Decoder {
     let cbor: CBOR
     let options: CBORDecodingOptions
-    var userInfo: [CodingUserInfoKey: Any] { [:] }
+    let maximumCodableDepth: Int
+    private var activeCodableDepth: Int
+    let userInfo: [CodingUserInfoKey: Any]
 
     // The coding path is held as a link to the parent decoder plus this decoder's
     // own step, and only assembled into an array when something asks for it — an
@@ -72,9 +134,19 @@ private final class _CBORDecoder: Decoder {
     private let parent: _CBORDecoder?
     private let component: PathComponent
 
-    init(cbor: CBOR, options: CBORDecodingOptions, parent: _CBORDecoder? = nil, component: PathComponent = .root) {
+    init(
+        cbor: CBOR,
+        options: CBORDecodingOptions,
+        maximumCodableDepth: Int,
+        userInfo: [CodingUserInfoKey: Any],
+        parent: _CBORDecoder? = nil,
+        component: PathComponent = .root
+    ) {
         self.cbor = cbor
         self.options = options
+        self.maximumCodableDepth = maximumCodableDepth
+        self.userInfo = userInfo
+        self.activeCodableDepth = parent?.activeCodableDepth ?? 0
         self.parent = parent
         self.component = component
     }
@@ -95,7 +167,11 @@ private final class _CBORDecoder: Decoder {
 
     /// A decoder for `value`, reached from this one by `component`.
     func child(_ value: CBOR, at component: PathComponent) -> _CBORDecoder {
-        _CBORDecoder(cbor: value, options: options, parent: self, component: component)
+        _CBORDecoder(
+            cbor: value, options: options,
+            maximumCodableDepth: maximumCodableDepth, userInfo: userInfo,
+            parent: self, component: component
+        )
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
@@ -116,9 +192,22 @@ private final class _CBORDecoder: Decoder {
         SingleValueContainer(decoder: self)
     }
 
-    /// Decode any `Decodable` type from this decoder's value, special-casing `Data`
-    /// and `Date` when Foundation support is enabled.
+    /// Decode any `Decodable` type from this decoder's value, special-casing
+    /// `[UInt8]`, and `Data` and `Date` when Foundation support is enabled.
     func unbox<T: Decodable>(as type: T.Type) throws -> T {
+        if type == [UInt8].self {
+            switch cbor {
+            case .byteString(let bytes):
+                return bytes as! T
+            case .array:
+                // An array of integers is how plain `Codable` shapes `[UInt8]`,
+                // and how this encoder wrote it before 1.0, so it still decodes,
+                // through the unkeyed container below.
+                break
+            default:
+                throw typeMismatch([UInt8].self, cbor, codingPath)
+            }
+        }
         #if FoundationSupport
         if type == Data.self {
             guard case .byteString(let bytes) = cbor else {
@@ -133,6 +222,14 @@ private final class _CBORDecoder: Decoder {
             return Date(timeIntervalSince1970: seconds) as! T
         }
         #endif
+        guard activeCodableDepth < maximumCodableDepth else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: codingPath,
+                debugDescription: "Decodable nesting exceeds the limit of \(maximumCodableDepth)."
+            ))
+        }
+        activeCodableDepth += 1
+        defer { activeCodableDepth -= 1 }
         return try T(from: self)
     }
 }
@@ -217,6 +314,13 @@ private func outOfRange(_ type: Any.Type, _ codingPath: [any CodingKey]) -> Deco
     ))
 }
 
+private func inexact(_ type: Any.Type, _ codingPath: [any CodingKey]) -> DecodingError {
+    DecodingError.dataCorrupted(DecodingError.Context(
+        codingPath: codingPath,
+        debugDescription: "Parsed CBOR integer cannot be represented exactly as \(type)."
+    ))
+}
+
 // MARK: - Scalar unboxing
 //
 // Each helper takes the coding path as an autoclosure so the path — which costs an
@@ -240,6 +344,7 @@ private func unboxDouble(_ cbor: CBOR, _ codingPath: @autoclosure () -> [any Cod
     case .half(let bits): return HalfPrecision.double(fromBits: bits)
     case .float(let value): return Double(value)
     case .double(let value): return value
+    case .unsignedInt, .negativeInt: return try unboxExactly(Double.self, cbor, codingPath())
     default: throw typeMismatch(Double.self, cbor, codingPath())
     }
 }
@@ -249,9 +354,40 @@ private func unboxFloat(_ cbor: CBOR, _ codingPath: @autoclosure () -> [any Codi
     switch cbor {
     case .half(let bits): return HalfPrecision.float(fromBits: bits)
     case .float(let value): return value
-    case .double(let value): return Float(value)
+    case .double(let value):
+        // Narrowing rounds, as `Float(_:)` does, but a finite value too large for
+        // `Float` throws rather than becoming infinity, as `Float16` decoding does
+        // in the standard library.
+        let narrowed = Float(value)
+        if narrowed.isInfinite && value.isFinite { throw outOfRange(Float.self, codingPath()) }
+        return narrowed
+    case .unsignedInt, .negativeInt: return try unboxExactly(Float.self, cbor, codingPath())
     default: throw typeMismatch(Float.self, cbor, codingPath())
     }
+}
+
+/// An integer as a floating-point type that holds it exactly. An integer that
+/// would have to be rounded throws, so decoding never changes a count or an
+/// identifier without saying so.
+@inline(__always)
+private func unboxExactly<T: BinaryFloatingPoint>(
+    _ type: T.Type, _ cbor: CBOR, _ codingPath: @autoclosure () -> [any CodingKey]
+) throws -> T {
+    let result: T?
+    switch cbor {
+    case .unsignedInt(let value):
+        result = T(exactly: value)
+    case .negativeInt(let argument):
+        // The value is -1 - argument, which is -(argument + 1). The sum overflows
+        // only for `UInt64.max`, whose value, -2^64, both `Double` and `Float` hold.
+        let (sum, overflow) = argument.addingReportingOverflow(1)
+        let magnitude: T? = overflow ? 0x1p64 : T(exactly: sum)
+        result = magnitude.map { -$0 }
+    default:
+        throw typeMismatch(type, cbor, codingPath())
+    }
+    guard let result else { throw inexact(type, codingPath()) }
+    return result
 }
 
 @inline(__always)
@@ -291,13 +427,26 @@ private struct KeyedContainer<Key: CodingKey>: KeyedDecodingContainerProtocol {
     var codingPath: [any CodingKey] { decoder.codingPath }
 
     var allKeys: [Key] {
-        map.keys.compactMap { key in
+        var keys: [Key] = []
+        var seen: Set<String> = []
+        // Text keys take precedence over integer keys with the same CodingKey.
+        for key in map.keys {
+            guard case .textString(let string) = key,
+                  let codingKey = Key(stringValue: string),
+                  seen.insert(codingKey.stringValue).inserted else { continue }
+            keys.append(codingKey)
+        }
+        for key in map.keys {
             switch key {
-            case .textString(let string): return Key(stringValue: string)
-            case .unsignedInt, .negativeInt: return key.intValue.flatMap(Key.init(intValue:))
-            default: return nil
+            case .unsignedInt, .negativeInt:
+                guard let integer = key.intValue,
+                      let codingKey = Key(intValue: integer),
+                      seen.insert(codingKey.stringValue).inserted else { continue }
+                keys.append(codingKey)
+            default: break
             }
         }
+        return keys
     }
 
     /// The value stored under `key`: by its text form, which is what the encoder

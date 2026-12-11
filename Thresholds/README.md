@@ -13,6 +13,13 @@ the slash as a directory separator. Files written by `update` are therefore
 never found, and the check fails with "Could not find any matching absolute
 thresholds" no matter what they contain. The layout here is what `check` reads.
 
+## Every benchmark needs a file here
+
+`check` skips a benchmark that has no file and still reports the run as "EQUAL
+to the defined thresholds". A new benchmark is therefore ungated until its file
+is added. Add it with the benchmark, using the p90 from the first
+`Benchmarks (Linux)` run that includes it.
+
 ## Why only `mallocCountTotal`
 
 `instructions` is not measured on CI at all: GitHub's containers do not expose
