@@ -21,6 +21,32 @@ struct MapKeyEquivalenceTests {
         #expect(try CBOR.decode(decoded.encode()) == decoded)
     }
 
+    @Test("text keys of every length hash and compare by their bytes")
+    func textKeyLengths() {
+        // Short keys hash as one word with their length, long ones (255 bytes
+        // and up) with a separate length word; cover both and the boundaries.
+        var keys: [String] = []
+        for length in Array(0...20) + [254, 255, 256, 300] {
+            keys.append(String(repeating: "a", count: length))
+            if length > 0 {
+                keys.append(String(repeating: "a", count: length - 1) + "b")
+            }
+            keys.append(String(repeating: "\u{00e9}", count: length))
+        }
+        var dictionary: [CBOR: Int] = [:]
+        for (index, key) in keys.enumerated() { dictionary[.textString(key)] = index }
+        #expect(dictionary.count == Set(keys.map { Array($0.utf8) }).count)
+
+        for key in keys {
+            // Built separately, so neither comparison nor hashing can lean on
+            // the two strings sharing storage.
+            let copy = String(decoding: Array(key.utf8), as: UTF8.self)
+            #expect(CBOR.textString(copy) == .textString(key))
+            #expect(CBOR.textString(copy).hashValue == CBOR.textString(key).hashValue)
+            #expect(dictionary[.textString(copy)] == keys.lastIndex(of: key))
+        }
+    }
+
     @Test("equal numeric floats are duplicate keys across widths and signed zero")
     func equivalentFloats() {
         for hex in [

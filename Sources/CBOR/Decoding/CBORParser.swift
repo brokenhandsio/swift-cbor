@@ -394,31 +394,22 @@ enum CBORParser {
     ) throws -> String {
         // Validate in place and copy once, rather than copying into an array
         // first and validating that.
-        if #available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, visionOS 26.0, *) {
+        if let fromSpan = textValidation.fromSpan {
             let bytes = try readSpan(length, span, &offset, item: start)
-            guard let utf8 = try? UTF8Span(validating: bytes) else {
+            guard let string = fromSpan(bytes) else {
                 throw CBORError.invalidUTF8(offset: start)
             }
-            return String(copying: utf8)
+            return string
         }
         let raw = try readBytes(length, span, &offset, item: start, source: source)
-        guard let string = validatedString(raw) else {
+        guard let string = textValidation.fromArray(raw) else {
             throw CBORError.invalidUTF8(offset: start)
         }
         return string
     }
 
-    /// Build a `String` from `bytes`, or return `nil` if they are not well-formed
-    /// UTF-8.
-    @inline(__always)
-    private static func validatedString(_ bytes: some Collection<UInt8>) -> String? {
-        if #available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            return String(validating: bytes, as: UTF8.self)
-        }
-        return validatedStringBackDeployed(bytes)
-    }
-
-    /// `validatedString(_:)` for OSes that predate `String(validating:as:)`.
+    /// Build a `String` from `bytes` on OSes that predate `String(validating:as:)`,
+    /// or return `nil` if they are not well-formed UTF-8.
     ///
     /// `String(decoding:as:)` never fails: it replaces each ill-formed sequence with
     /// U+FFFD. That substitution always changes the bytes — the replacement is
@@ -464,7 +455,7 @@ enum CBORParser {
         item start: Int,
         source: ArraySlice<UInt8>?
     ) throws -> CBOR {
-        var bytes: [UInt8] = []
+        var string = ""
         while true {
             let chunk = offset
             let initialByte = try readByte(span, &offset, item: chunk)
@@ -473,17 +464,11 @@ enum CBORParser {
                 throw CBORError.invalidIndefiniteLength(offset: chunk)
             }
             let length = try readArgument(initialByte & 0x1f, span, &offset, item: chunk)
-            let chunkStart = bytes.count
-            try appendBytes(length, span, &offset, item: chunk, source: source, to: &bytes)
             // Each definite text chunk must be valid UTF-8 on its own. A code
             // point split across two chunks is invalid even if their concatenation
-            // is valid (RFC 8949 §3.2.3).
-            guard validatedString(bytes[chunkStart...]) != nil else {
-                throw CBORError.invalidUTF8(offset: chunk)
-            }
-        }
-        guard let string = validatedString(bytes) else {
-            throw CBORError.invalidUTF8(offset: start)
+            // is valid (RFC 8949 §3.2.3). Chunks that are each valid always join
+            // into valid UTF-8, so the result needs no second check.
+            string += try readTextString(length, span, &offset, item: chunk, source: source)
         }
         return .textString(string)
     }
@@ -533,5 +518,35 @@ extension ArraySlice {
     @inline(__always)
     fileprivate subscript(slice offsets: Range<Int>) -> ArraySlice<Element> {
         self[(startIndex + offsets.lowerBound)..<(startIndex + offsets.upperBound)]
+    }
+}
+
+// MARK: - UTF-8 validation
+
+/// How text strings are validated, chosen once per process. An `#available`
+/// check costs about a hundred instructions on Apple platforms, which is more
+/// than validating a short string, so `readTextString` must not repeat it.
+private let textValidation = TextValidation()
+
+private struct TextValidation: Sendable {
+    /// Validates the input in place and copies it once. `nil` on OSes without
+    /// `UTF8Span`, which copy the bytes into an array first.
+    let fromSpan: (@Sendable (Span<UInt8>) -> String?)?
+    let fromArray: @Sendable ([UInt8]) -> String?
+
+    init() {
+        if #available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, visionOS 26.0, *) {
+            fromSpan = { bytes in
+                guard let utf8 = try? UTF8Span(validating: bytes) else { return nil }
+                return String(copying: utf8)
+            }
+        } else {
+            fromSpan = nil
+        }
+        if #available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
+            fromArray = { String(validating: $0, as: UTF8.self) }
+        } else {
+            fromArray = { CBORParser.validatedStringBackDeployed($0) }
+        }
     }
 }

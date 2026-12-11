@@ -259,6 +259,19 @@ struct CodableCorrectnessTests {
         #expect(decoded.value == 9)
     }
 
+    @Test("allKeys deduplicates the same way in maps too large to scan")
+    func allKeysDeduplicatesLargeMaps() throws {
+        // Integer keys 1...20 and text keys "1"..."10": the first ten of each
+        // collide, so the text forms win and the integers 11...20 are kept.
+        var map: [CBOR: CBOR] = [:]
+        for key in 1...20 { map[.unsignedInt(UInt64(key))] = 2 }
+        for key in 1...10 { map[.textString(String(key))] = 9 }
+        let decoded = try CBORDecoder().decode(NumericKeyProbe.self, from: CBOR.map(map).encode())
+        #expect(decoded.keys.count == 20)
+        #expect(Set(decoded.keys) == Set((1...20).map(String.init)))
+        #expect(decoded.value == 9)
+    }
+
     // MARK: Slices
 
     @Test("decoding from a slice that does not start at zero")
