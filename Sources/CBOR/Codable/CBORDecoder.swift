@@ -20,6 +20,12 @@ import Foundation
 /// `[UInt8]` decodes from a byte string, as ``CBOREncoder`` writes it, or from an
 /// array of integers, as plain `Codable` shapes it.
 ///
+/// `Double` and `Float` decode from a float of any width, and from an integer the
+/// type holds exactly, as other encoders write whole numbers. An integer that
+/// would have to be rounded throws: `9007199254740993` (2^53 + 1) is not a
+/// `Double`. A double decoded as `Float` is rounded, as `Float(_:)` rounds it,
+/// unless it is too large for `Float`, which throws rather than becoming infinity.
+///
 /// With the `FoundationSupport` trait (the default), `Data` decodes from a byte
 /// string and `Date` from a number of seconds since 1970-01-01T00:00Z, either
 /// wrapped in tag 1 as ``CBOREncoder`` writes it or bare, as protocols such as
@@ -308,6 +314,13 @@ private func outOfRange(_ type: Any.Type, _ codingPath: [any CodingKey]) -> Deco
     ))
 }
 
+private func inexact(_ type: Any.Type, _ codingPath: [any CodingKey]) -> DecodingError {
+    DecodingError.dataCorrupted(DecodingError.Context(
+        codingPath: codingPath,
+        debugDescription: "Parsed CBOR integer cannot be represented exactly as \(type)."
+    ))
+}
+
 // MARK: - Scalar unboxing
 //
 // Each helper takes the coding path as an autoclosure so the path — which costs an
@@ -331,6 +344,7 @@ private func unboxDouble(_ cbor: CBOR, _ codingPath: @autoclosure () -> [any Cod
     case .half(let bits): return HalfPrecision.double(fromBits: bits)
     case .float(let value): return Double(value)
     case .double(let value): return value
+    case .unsignedInt, .negativeInt: return try unboxExactly(Double.self, cbor, codingPath())
     default: throw typeMismatch(Double.self, cbor, codingPath())
     }
 }
@@ -340,9 +354,40 @@ private func unboxFloat(_ cbor: CBOR, _ codingPath: @autoclosure () -> [any Codi
     switch cbor {
     case .half(let bits): return HalfPrecision.float(fromBits: bits)
     case .float(let value): return value
-    case .double(let value): return Float(value)
+    case .double(let value):
+        // Narrowing rounds, as `Float(_:)` does, but a finite value too large for
+        // `Float` throws rather than becoming infinity, as `Float16` decoding does
+        // in the standard library.
+        let narrowed = Float(value)
+        if narrowed.isInfinite && value.isFinite { throw outOfRange(Float.self, codingPath()) }
+        return narrowed
+    case .unsignedInt, .negativeInt: return try unboxExactly(Float.self, cbor, codingPath())
     default: throw typeMismatch(Float.self, cbor, codingPath())
     }
+}
+
+/// An integer as a floating-point type that holds it exactly. An integer that
+/// would have to be rounded throws, so decoding never changes a count or an
+/// identifier without saying so.
+@inline(__always)
+private func unboxExactly<T: BinaryFloatingPoint>(
+    _ type: T.Type, _ cbor: CBOR, _ codingPath: @autoclosure () -> [any CodingKey]
+) throws -> T {
+    let result: T?
+    switch cbor {
+    case .unsignedInt(let value):
+        result = T(exactly: value)
+    case .negativeInt(let argument):
+        // The value is -1 - argument, which is -(argument + 1). The sum overflows
+        // only for `UInt64.max`, whose value, -2^64, both `Double` and `Float` hold.
+        let (sum, overflow) = argument.addingReportingOverflow(1)
+        let magnitude: T? = overflow ? 0x1p64 : T(exactly: sum)
+        result = magnitude.map { -$0 }
+    default:
+        throw typeMismatch(type, cbor, codingPath())
+    }
+    guard let result else { throw inexact(type, codingPath()) }
+    return result
 }
 
 @inline(__always)

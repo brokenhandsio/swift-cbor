@@ -151,6 +151,11 @@ from a byte string, and also from an array of integers, which is how plain
 `Codable` shapes it. Other collections of bytes, such as `ContiguousArray<UInt8>`,
 are still arrays.
 
+`Double` and `Float` also decode from integers, as other encoders write whole
+numbers, but only from an integer the type holds exactly: 2⁵³ + 1 throws rather
+than decoding as a `Double`. A double too large for `Float` throws rather than
+becoming infinity.
+
 With the `FoundationSupport` trait enabled (the default), two Foundation
 types get a native CBOR form:
 
