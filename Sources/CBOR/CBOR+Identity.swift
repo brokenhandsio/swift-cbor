@@ -23,7 +23,7 @@ extension CBOR {
         case (.unsignedInt(let a), .unsignedInt(let b)): return a == b
         case (.negativeInt(let a), .negativeInt(let b)): return a == b
         case (.byteString(let a), .byteString(let b)): return a == b
-        case (.textString(let a), .textString(let b)): return a.utf8.elementsEqual(b.utf8)
+        case (.textString(let a), .textString(let b)): return utf8Equal(a, b)
         case (.simple(let a), .simple(let b)): return a == b
         case (.bool(let a), .bool(let b)): return a == b
         case (.null, .null): return true
@@ -192,22 +192,7 @@ extension CBOR {
             hasher.combine(2 as UInt8)
             hasher.combine(value)
         case .textString(let value):
-            hasher.combine(3 as UInt8)
-            hasher.combine(value.utf8.count)
-            // Combine up to eight UTF-8 bytes at once. Hashing each byte
-            // separately is expensive for maps with many text keys.
-            var chunk: UInt64 = 0
-            var bytesInChunk = 0
-            for byte in value.utf8 {
-                chunk = (chunk << 8) | UInt64(byte)
-                bytesInChunk += 1
-                if bytesInChunk == 8 {
-                    hasher.combine(chunk)
-                    chunk = 0
-                    bytesInChunk = 0
-                }
-            }
-            if bytesInChunk != 0 { hasher.combine(chunk) }
+            hashText(value, into: &hasher) // tag 3, combined with the bytes
         case .simple(let value):
             hasher.combine(7 as UInt8)
             hasher.combine(value)
@@ -251,6 +236,156 @@ extension CBOR {
         default:
             preconditionFailure("floatKey requires a float")
         }
+    }
+}
+
+// MARK: - Text identity
+//
+// Text keys are compared and hashed by their UTF-8 bytes, which Swift's own
+// `String` equality and hashing do not do. Both run on every map-key lookup.
+// Reading the bytes through `String.UTF8View` costs dozens of instructions per
+// byte, so where the OS has it they are read through a `Span` instead. Which
+// way is chosen once: an `#available` check costs about a hundred
+// instructions on Apple platforms, more than comparing a short ASCII key.
+
+private let textIdentity = TextIdentity()
+
+/// The text equality and hashing this OS supports. Both ways are reachable
+/// from tests, which check that they agree.
+struct TextIdentity: Sendable {
+    let equal: @Sendable (String, String) -> Bool
+    let hash: @Sendable (String, inout Hasher) -> Void
+
+    init() {
+        if #available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, visionOS 26.0, *) {
+            equal = Self.spanEqual
+            hash = Self.spanHash
+        } else {
+            equal = Self.iteratorEqual
+            hash = Self.iteratorHash
+        }
+    }
+}
+
+/// Whether two strings have the same UTF-8 bytes.
+@inline(__always)
+private func utf8Equal(_ a: String, _ b: String) -> Bool {
+    textIdentity.equal(a, b)
+}
+
+/// Hash a text string by its UTF-8 bytes, consistently with `utf8Equal`,
+/// starting with its type tag. This may depend on nothing but the bytes, such
+/// as what `String` happens to know about them.
+@inline(__always)
+private func hashText(_ string: String, into hasher: inout Hasher) {
+    textIdentity.hash(string, &hasher)
+}
+
+/// Packs a text string's type tag, length and bytes into the 64-bit words it
+/// is hashed as.
+///
+/// The first word holds tag 3 in its low byte, as the other scalars' tags
+/// start their input, then the length, then up to six bytes, so most keys take
+/// a single `combine`. A length of 255 or more is written as 255 followed by a
+/// word of its own. Either way the length fixes how many words follow, so one
+/// string's input never runs into the next value's.
+private struct TextHashWriter {
+    private var word: UInt64
+    private var shift: UInt64
+
+    @inline(__always)
+    init(count: Int, into hasher: inout Hasher) {
+        if count < 255 {
+            word = 3 | UInt64(count) << 8
+            shift = 16
+        } else {
+            hasher.combine(3 | 255 << 8 as UInt64)
+            hasher.combine(UInt64(count))
+            word = 0
+            shift = 0
+        }
+    }
+
+    @inline(__always)
+    mutating func append(_ byte: UInt8, into hasher: inout Hasher) {
+        word |= UInt64(byte) << shift
+        shift += 8
+        if shift == 64 {
+            hasher.combine(word)
+            word = 0
+            shift = 0
+        }
+    }
+
+    @inline(__always)
+    func finish(into hasher: inout Hasher) {
+        if shift != 0 { hasher.combine(word) }
+    }
+}
+
+extension TextIdentity {
+    @available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, visionOS 26.0, *)
+    static func spanEqual(_ a: String, _ b: String) -> Bool {
+        // Equal bytes are always canonically equivalent, so `String`'s comparison
+        // rejects most unequal keys cheaply.
+        guard a == b else { return false }
+        let x = a.utf8Span
+        let y = b.utf8Span
+        // Two strings in NFC are canonically equivalent exactly when their bytes
+        // match. ASCII strings, which most keys are, are always known to be NFC.
+        if x.isKnownNFC && y.isKnownNFC { return true }
+        let p = x.span
+        let q = y.span
+        guard p.count == q.count else { return false }
+        for index in p.indices where p[index] != q[index] {
+            return false
+        }
+        return true
+    }
+
+    static func iteratorEqual(_ a: String, _ b: String) -> Bool {
+        guard a == b, a.utf8.count == b.utf8.count else { return false }
+        return a.utf8.elementsEqual(b.utf8)
+    }
+
+    /// The same words as `TextHashWriter` writes, assembled a word at a time,
+    /// which takes about half the instructions per byte.
+    @available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, visionOS 26.0, *)
+    static func spanHash(_ string: String, into hasher: inout Hasher) {
+        let bytes = string.utf8.span
+        let count = bytes.count
+        var index = 0
+        if count < 255 {
+            var word = 3 | UInt64(count) << 8
+            var shift: UInt64 = 16
+            while index < count && shift < 64 {
+                word |= UInt64(bytes[index]) << shift
+                index += 1
+                shift += 8
+            }
+            hasher.combine(word)
+        } else {
+            hasher.combine(3 | 255 << 8 as UInt64)
+            hasher.combine(UInt64(count))
+        }
+        while index < count {
+            var word: UInt64 = 0
+            var shift: UInt64 = 0
+            while index < count && shift < 64 {
+                word |= UInt64(bytes[index]) << shift
+                index += 1
+                shift += 8
+            }
+            hasher.combine(word)
+        }
+    }
+
+    static func iteratorHash(_ string: String, into hasher: inout Hasher) {
+        var writer = TextHashWriter(count: string.utf8.count, into: &hasher)
+        for byte in string.utf8 {
+            writer.append(byte, into: &hasher)
+        }
+        writer.finish(into: &hasher)
     }
 }
 

@@ -63,19 +63,33 @@ public struct CBOREncoder: Sendable {
             return out
         }
         if T.self == Date.self {
-            EncodingNode.date(value as! Date).write(to: &out)
+            dateNode(value).write(to: &out)
             return out
         }
         #endif
+        if let node = scalarNode(value) {
+            node.write(to: &out)
+            return out
+        }
         // Encoder.userInfo is specified as [CodingUserInfoKey: Any]. Convert
         // once per encode, then share that dictionary with all nested encoders.
-        let protocolUserInfo: [CodingUserInfoKey: Any] =
-            userInfo.isEmpty ? [:] : userInfo.mapValues { $0 as Any }
+        // Without any, every encoder and container holds `nil` and pays nothing
+        // for it.
+        let protocolUserInfo = userInfo.isEmpty ? nil : protocolUserInfo(userInfo)
         let encoder = _CBOREncoder(userInfo: protocolUserInfo)
         try value.encode(to: encoder)
         encoder.write(to: &out)
         return out
     }
+}
+
+/// `userInfo` as `Encoder.userInfo` types it. Kept out of line: inlined, its
+/// generic setup runs on every encode, even one without any `userInfo`.
+@inline(never)
+private func protocolUserInfo(
+    _ userInfo: [CodingUserInfoKey: any Sendable]
+) -> [CodingUserInfoKey: Any] {
+    userInfo.mapValues { $0 as Any }
 }
 
 // MARK: - Intermediate node
@@ -135,11 +149,20 @@ private struct EncodingPath {
 
     var codingPath: [any CodingKey] {
         guard let index else { return prefix }
-        return prefix + [EncodingPathKey.index(index)]
+        var keys = prefix
+        keys.append(EncodingPathKey.index(index))
+        return keys
     }
 
+    /// This path and then `key`, built in one allocation: `codingPath + [key]`
+    /// costs up to four for a key below an array element.
     func appending(_ key: any CodingKey) -> EncodingPath {
-        EncodingPath(prefix: codingPath + [key])
+        var keys: [any CodingKey] = []
+        keys.reserveCapacity(prefix.count + 2)
+        keys.append(contentsOf: prefix)
+        if let index { keys.append(EncodingPathKey.index(index)) }
+        keys.append(key)
+        return EncodingPath(prefix: keys)
     }
 
     func appendingIndex(_ index: Int) -> EncodingPath {
@@ -167,11 +190,43 @@ private enum EncodingPathKey: CodingKey {
     init?(intValue: Int) { self = .index(intValue) }
 }
 
-/// Encode a nested `Encodable` value into a node, special-casing `[UInt8]`, `Data`
-/// and `Date`.
+#if FoundationSupport
+/// The node for `value`, which is a `Date`. Kept out of line: `Date`'s size is
+/// only known at run time, so the stack space for one would otherwise be set up
+/// on every call that checks for it.
+@inline(never)
+private func dateNode<T>(_ value: T) -> EncodingNode {
+    .date(value as! Date)
+}
+#endif
+
+/// The node for `value` if it is an `Int`, `String`, `Double`, `Float` or
+/// `Bool`, the scalars arrays and dictionaries hold most often, or `nil`.
+///
+/// Arrays and dictionaries encode every element through the generic
+/// `encode(_:)`, even an `Int`, and the general route gives each one an encoder
+/// and a container of its own. These types encode as one value through their
+/// single-value container, so building that value here gives the same bytes
+/// with two allocations fewer per element.
+@inline(__always)
+private func scalarNode<T: Encodable>(_ value: T) -> EncodingNode? {
+    if T.self == Int.self { return .scalar(cborFromSigned(Int64(value as! Int))) }
+    if T.self == String.self { return .scalar(.textString(value as! String)) }
+    if T.self == Double.self { return .scalar(.double(value as! Double)) }
+    if T.self == Float.self { return .scalar(.float(value as! Float)) }
+    if T.self == Bool.self { return .scalar(.bool(value as! Bool)) }
+    return nil
+}
+
+/// Encode a nested `Encodable` value into a node, special-casing the commonest
+/// scalars, `[UInt8]`, `Data` and `Date`. `path` is only built for the values
+/// that need an encoder of their own.
 private func boxNode<T: Encodable>(
-    _ value: T, path: EncodingPath, userInfo: [CodingUserInfoKey: Any]
+    _ value: T, path: @autoclosure () -> EncodingPath, userInfo: [CodingUserInfoKey: Any]?
 ) throws -> EncodingNode {
+    if let node = scalarNode(value) {
+        return node
+    }
     if T.self == [UInt8].self {
         return .scalar(.byteString(value as! [UInt8]))
     }
@@ -180,10 +235,10 @@ private func boxNode<T: Encodable>(
         return .scalar(.byteString([UInt8](value as! Data)))
     }
     if T.self == Date.self {
-        return .date(value as! Date)
+        return dateNode(value)
     }
     #endif
-    let encoder = _CBOREncoder(path: path, userInfo: userInfo)
+    let encoder = _CBOREncoder(path: path(), userInfo: userInfo)
     try value.encode(to: encoder)
     return encoder.asNode
 }
@@ -241,13 +296,14 @@ private func writeMap(
 private final class _CBOREncoder: Encoder {
     let path: EncodingPath
     var codingPath: [any CodingKey] { path.codingPath }
-    let userInfo: [CodingUserInfoKey: Any]
+    private let userInfoStorage: [CodingUserInfoKey: Any]?
+    var userInfo: [CodingUserInfoKey: Any] { userInfoStorage ?? [:] }
 
     private var topContainer: (any EncodingContainerNode)?
 
-    init(path: EncodingPath = EncodingPath(), userInfo: [CodingUserInfoKey: Any]) {
+    init(path: EncodingPath = EncodingPath(), userInfo: [CodingUserInfoKey: Any]?) {
         self.path = path
-        self.userInfo = userInfo
+        self.userInfoStorage = userInfo
     }
 
     /// This encoder's result as a node (for nesting), or `null` if nothing was encoded.
@@ -265,19 +321,19 @@ private final class _CBOREncoder: Encoder {
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
-        let container = KeyedContainer<Key>(path: path, userInfo: userInfo)
+        let container = KeyedContainer<Key>(path: path, userInfo: userInfoStorage)
         topContainer = container
         return KeyedEncodingContainer(container)
     }
 
     func unkeyedContainer() -> any UnkeyedEncodingContainer {
-        let container = UnkeyedContainer(path: path, userInfo: userInfo)
+        let container = UnkeyedContainer(path: path, userInfo: userInfoStorage)
         topContainer = container
         return container
     }
 
     func singleValueContainer() -> any SingleValueEncodingContainer {
-        let container = SingleValueContainer(path: path, userInfo: userInfo)
+        let container = SingleValueContainer(path: path, userInfo: userInfoStorage)
         topContainer = container
         return container
     }
@@ -297,10 +353,10 @@ private final class EncoderNode: EncodingContainerNode {
 private final class KeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtocol, EncodingContainerNode {
     let path: EncodingPath
     var codingPath: [any CodingKey] { path.codingPath }
-    let userInfo: [CodingUserInfoKey: Any]
+    let userInfo: [CodingUserInfoKey: Any]?
     private var storage: [(key: CBOR, node: EncodingNode)] = []
 
-    init(path: EncodingPath, userInfo: [CodingUserInfoKey: Any]) {
+    init(path: EncodingPath, userInfo: [CodingUserInfoKey: Any]?) {
         self.path = path
         self.userInfo = userInfo
     }
@@ -379,10 +435,10 @@ private final class KeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtoc
 private final class UnkeyedContainer: UnkeyedEncodingContainer, EncodingContainerNode {
     let path: EncodingPath
     var codingPath: [any CodingKey] { path.codingPath }
-    let userInfo: [CodingUserInfoKey: Any]
+    let userInfo: [CodingUserInfoKey: Any]?
     private var storage: [EncodingNode] = []
 
-    init(path: EncodingPath, userInfo: [CodingUserInfoKey: Any]) {
+    init(path: EncodingPath, userInfo: [CodingUserInfoKey: Any]?) {
         self.path = path
         self.userInfo = userInfo
     }
@@ -442,10 +498,10 @@ private final class UnkeyedContainer: UnkeyedEncodingContainer, EncodingContaine
 private final class SingleValueContainer: SingleValueEncodingContainer, EncodingContainerNode {
     let path: EncodingPath
     var codingPath: [any CodingKey] { path.codingPath }
-    let userInfo: [CodingUserInfoKey: Any]
+    let userInfo: [CodingUserInfoKey: Any]?
     private var node: EncodingNode = .scalar(.null)
 
-    init(path: EncodingPath, userInfo: [CodingUserInfoKey: Any]) {
+    init(path: EncodingPath, userInfo: [CodingUserInfoKey: Any]?) {
         self.path = path
         self.userInfo = userInfo
     }

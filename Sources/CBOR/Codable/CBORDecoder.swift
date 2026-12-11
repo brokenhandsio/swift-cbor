@@ -98,16 +98,27 @@ public struct CBORDecoder: Sendable {
     }
 
     private func decode<T: Decodable>(_ type: T.Type, fromValue cbor: CBOR) throws -> T {
+        if isScalar(type) {
+            return try decodeScalar(cbor, as: type, depth: 0, limit: maximumCodableDepth, [])
+        }
         // Decoder.userInfo is specified as [CodingUserInfoKey: Any]. Convert
         // once per decode, then share that dictionary with all child decoders.
-        let protocolUserInfo: [CodingUserInfoKey: Any] =
-            userInfo.isEmpty ? [:] : userInfo.mapValues { $0 as Any }
-        return try _CBORDecoder(
-            cbor: cbor, options: options, maximumCodableDepth: maximumCodableDepth,
-            userInfo: protocolUserInfo
+        // Without any, every decoder holds `nil` and pays nothing for it.
+        let protocolUserInfo = userInfo.isEmpty ? nil : protocolUserInfo(userInfo)
+        let decoder = _CBORDecoder(
+            cbor: cbor, maximumCodableDepth: maximumCodableDepth, userInfo: protocolUserInfo
         )
-            .unbox(as: type)
+        return try decoder.unbox(as: type)
     }
+}
+
+/// `userInfo` as `Decoder.userInfo` types it. Kept out of line: inlined, its
+/// generic setup runs on every decode, even one without any `userInfo`.
+@inline(never)
+private func protocolUserInfo(
+    _ userInfo: [CodingUserInfoKey: any Sendable]
+) -> [CodingUserInfoKey: Any] {
+    userInfo.mapValues { $0 as Any }
 }
 
 // MARK: - Decoder
@@ -121,10 +132,9 @@ private enum PathComponent {
 
 private final class _CBORDecoder: Decoder {
     let cbor: CBOR
-    let options: CBORDecodingOptions
     let maximumCodableDepth: Int
     private var activeCodableDepth: Int
-    let userInfo: [CodingUserInfoKey: Any]
+    private let userInfoStorage: [CodingUserInfoKey: Any]?
 
     // The coding path is held as a link to the parent decoder plus this decoder's
     // own step, and only assembled into an array when something asks for it — an
@@ -134,22 +144,27 @@ private final class _CBORDecoder: Decoder {
     private let parent: _CBORDecoder?
     private let component: PathComponent
 
-    init(
-        cbor: CBOR,
-        options: CBORDecodingOptions,
-        maximumCodableDepth: Int,
-        userInfo: [CodingUserInfoKey: Any],
-        parent: _CBORDecoder? = nil,
-        component: PathComponent = .root
-    ) {
+    /// The root decoder of one `decode` call.
+    init(cbor: CBOR, maximumCodableDepth: Int, userInfo: [CodingUserInfoKey: Any]?) {
         self.cbor = cbor
-        self.options = options
         self.maximumCodableDepth = maximumCodableDepth
-        self.userInfo = userInfo
-        self.activeCodableDepth = parent?.activeCodableDepth ?? 0
+        self.activeCodableDepth = 0
+        self.userInfoStorage = userInfo
+        self.parent = nil
+        self.component = .root
+    }
+
+    /// A decoder for `cbor`, reached from `parent` by `component`.
+    private init(cbor: CBOR, parent: _CBORDecoder, component: PathComponent) {
+        self.cbor = cbor
+        self.maximumCodableDepth = parent.maximumCodableDepth
+        self.activeCodableDepth = parent.activeCodableDepth
+        self.userInfoStorage = parent.userInfoStorage
         self.parent = parent
         self.component = component
     }
+
+    var userInfo: [CodingUserInfoKey: Any] { userInfoStorage ?? [:] }
 
     var codingPath: [any CodingKey] {
         var reversedPath: [any CodingKey] = []
@@ -167,10 +182,25 @@ private final class _CBORDecoder: Decoder {
 
     /// A decoder for `value`, reached from this one by `component`.
     func child(_ value: CBOR, at component: PathComponent) -> _CBORDecoder {
-        _CBORDecoder(
-            cbor: value, options: options,
-            maximumCodableDepth: maximumCodableDepth, userInfo: userInfo,
-            parent: self, component: component
+        _CBORDecoder(cbor: value, parent: self, component: component)
+    }
+
+    /// The coding path of the child reached by `component`.
+    func codingPath(appending component: PathComponent) -> [any CodingKey] {
+        switch component {
+        case .root: codingPath
+        case .key(let key): codingPath + [key]
+        case .index(let index): codingPath + [PathKey(index: index)]
+        }
+    }
+
+    /// What `child(value, at: component).unbox(as: type)` returns, without
+    /// allocating the child, for a `T` that `isScalar` accepts.
+    @inline(__always)
+    func unboxScalar<T: Decodable>(_ value: CBOR, at component: PathComponent, as type: T.Type) throws -> T {
+        try decodeScalar(
+            value, as: type, depth: activeCodableDepth, limit: maximumCodableDepth,
+            codingPath(appending: component)
         )
     }
 
@@ -216,22 +246,70 @@ private final class _CBORDecoder: Decoder {
             return Data(bytes) as! T
         }
         if type == Date.self {
-            guard let seconds = epochSeconds(cbor) else {
-                throw typeMismatch(Date.self, cbor, codingPath)
-            }
-            return Date(timeIntervalSince1970: seconds) as! T
+            return try unboxDate(as: type)
         }
         #endif
         guard activeCodableDepth < maximumCodableDepth else {
-            throw DecodingError.dataCorrupted(DecodingError.Context(
-                codingPath: codingPath,
-                debugDescription: "Decodable nesting exceeds the limit of \(maximumCodableDepth)."
-            ))
+            throw nestingTooDeep(maximumCodableDepth, codingPath)
         }
         activeCodableDepth += 1
         defer { activeCodableDepth -= 1 }
         return try T(from: self)
     }
+}
+
+#if FoundationSupport
+extension _CBORDecoder {
+    /// This decoder's value as a `Date`. Kept out of line: `Date`'s size is only
+    /// known at run time, so the stack space for one would otherwise be set up
+    /// on every `unbox`.
+    @inline(never)
+    fileprivate func unboxDate<T>(as type: T.Type) throws -> T {
+        guard let seconds = epochSeconds(cbor) else {
+            throw typeMismatch(Date.self, cbor, codingPath)
+        }
+        return Date(timeIntervalSince1970: seconds) as! T
+    }
+}
+#endif
+
+/// The error for `Decodable` calls nested more than `limit` deep.
+private func nestingTooDeep(_ limit: Int, _ codingPath: [any CodingKey]) -> DecodingError {
+    DecodingError.dataCorrupted(DecodingError.Context(
+        codingPath: codingPath,
+        debugDescription: "Decodable nesting exceeds the limit of \(limit)."
+    ))
+}
+
+/// Whether `T` is an `Int`, `String`, `Double`, `Float` or `Bool`, the scalars
+/// arrays and dictionaries hold most often, which `decodeScalar` decodes
+/// directly.
+///
+/// Arrays and dictionaries decode every element through the generic
+/// `decode(_:)`, even an `Int`, and the general route gives each one a decoder
+/// of its own. These types decode through their single-value container, so
+/// `decodeScalar` reads the value the way that container does, after the same
+/// nesting check `unbox` makes, with the same results and errors and no
+/// allocation. This is a separate test, rather than `decodeScalar` returning an
+/// optional, because generic code that has not been specialized looks up the
+/// metadata for `T?` at run time, which costs more than it saves.
+@inline(__always)
+private func isScalar<T>(_ type: T.Type) -> Bool {
+    T.self == Int.self || T.self == String.self || T.self == Double.self
+        || T.self == Float.self || T.self == Bool.self
+}
+
+/// `cbor` as `T`, which must be a type `isScalar` accepts.
+private func decodeScalar<T: Decodable>(
+    _ cbor: CBOR, as type: T.Type, depth: Int, limit: Int,
+    _ codingPath: @autoclosure () -> [any CodingKey]
+) throws -> T {
+    guard depth < limit else { throw nestingTooDeep(limit, codingPath()) }
+    if T.self == Int.self { return try unboxSigned(cbor, Int.self, codingPath()) as! T }
+    if T.self == String.self { return try unboxString(cbor, codingPath()) as! T }
+    if T.self == Double.self { return try unboxDouble(cbor, codingPath()) as! T }
+    if T.self == Float.self { return try unboxFloat(cbor, codingPath()) as! T }
+    return try unboxBool(cbor, codingPath()) as! T
 }
 
 /// A coding-path entry the decoder supplies itself: an array index, or `super`.
@@ -428,25 +506,39 @@ private struct KeyedContainer<Key: CodingKey>: KeyedDecodingContainerProtocol {
 
     var allKeys: [Key] {
         var keys: [Key] = []
-        var seen: Set<String> = []
+        keys.reserveCapacity(map.count)
+        // Keys already taken, by `stringValue`. A small map's keys are checked
+        // against each other directly, which costs less than setting up a set.
+        var seen: Set<String>? = map.count > 16 ? Set(minimumCapacity: map.count) : nil
         // Text keys take precedence over integer keys with the same CodingKey.
         for key in map.keys {
             guard case .textString(let string) = key,
-                  let codingKey = Key(stringValue: string),
-                  seen.insert(codingKey.stringValue).inserted else { continue }
-            keys.append(codingKey)
+                  let codingKey = Key(stringValue: string) else { continue }
+            Self.append(codingKey, to: &keys, seen: &seen)
         }
         for key in map.keys {
             switch key {
             case .unsignedInt, .negativeInt:
                 guard let integer = key.intValue,
-                      let codingKey = Key(intValue: integer),
-                      seen.insert(codingKey.stringValue).inserted else { continue }
-                keys.append(codingKey)
+                      let codingKey = Key(intValue: integer) else { continue }
+                Self.append(codingKey, to: &keys, seen: &seen)
             default: break
             }
         }
         return keys
+    }
+
+    /// Append `key` to `keys` unless a key with the same `stringValue` is there.
+    private static func append(_ key: Key, to keys: inout [Key], seen: inout Set<String>?) {
+        let string = key.stringValue
+        if let inserted = seen?.insert(string).inserted {
+            guard inserted else { return }
+        } else {
+            for existing in keys where existing.stringValue == string {
+                return
+            }
+        }
+        keys.append(key)
     }
 
     /// The value stored under `key`: by its text form, which is what the encoder
@@ -492,7 +584,11 @@ private struct KeyedContainer<Key: CodingKey>: KeyedDecodingContainerProtocol {
     func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { try unboxUnsigned(find(key), type, codingPath + [key]) }
 
     func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
-        try decoder.child(find(key), at: .key(key)).unbox(as: type)
+        let value = try find(key)
+        if isScalar(type) {
+            return try decoder.unboxScalar(value, at: .key(key), as: type)
+        }
+        return try decoder.child(value, at: .key(key)).unbox(as: type)
     }
 
     func nestedContainer<NestedKey: CodingKey>(
@@ -576,6 +672,9 @@ private final class UnkeyedContainer: UnkeyedDecodingContainer {
 
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         let value = try next(type)
+        if isScalar(type) {
+            return try decoder.unboxScalar(value, at: .index(currentIndex - 1), as: type)
+        }
         return try decoder.child(value, at: .index(currentIndex - 1)).unbox(as: type)
     }
 
@@ -624,7 +723,11 @@ private struct SingleValueContainer: SingleValueDecodingContainer {
 
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         // The value and its path are this decoder's own, so it decodes `T` itself
-        // rather than wrapping a copy of itself in a new decoder.
-        try decoder.unbox(as: type)
+        // rather than wrapping a copy of itself in a new decoder: `.root` adds
+        // no step to the path.
+        if isScalar(type) {
+            return try decoder.unboxScalar(cbor, at: .root, as: type)
+        }
+        return try decoder.unbox(as: type)
     }
 }
